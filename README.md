@@ -65,5 +65,5 @@ Configuration file: `config/optim-client.toml`
 ---
 
 ## Compatibility Notes
-- **Standalone / Vanilla Renderer**: Designed to hook vanilla `SectionCompiler` and `LevelRenderer` directly. Do **not** run alongside Sodium/Embeddium (which completely replace `SectionCompiler` and `LevelRenderer.renderSectionLayer`).
+- **Dual-Mode (Standalone Vanilla + Sodium 0.8.x Compatible)**: `OptimMixinPlugin` automatically detects Sodium (`0.8.12+`) at launch. Without Sodium, all 6 vanilla offload passes run. **With Sodium installed**, conflicting vanilla mixins are disabled and Optim stacks **CPU Software Hi-Z Occlusion Culling**, **Sub-Pixel Footprint Culling** (hooking Sodium's `SectionCollector.visit`), and **Cutout-to-Opaque Early-Z Leaf Promotion** directly on top of Sodium!
 - **OpenGL ES / LTW / Zink / MobileGlues**: Uses 100% standard `DefaultVertexFormat.BLOCK` VBOs and zero exotic OpenGL 4.5/4.6 extensions.

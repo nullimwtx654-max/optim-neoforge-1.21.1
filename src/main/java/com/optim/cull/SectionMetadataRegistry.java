@@ -2,11 +2,14 @@ package com.optim.cull;
 
 import net.minecraft.core.SectionPos;
 
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiConsumer;
 
 /**
  * Thread-safe registry mapping compiled SectionPos (as packed long) to its CPU-computed SectionMetadata.
- * Written by chunk compiler worker threads; read lock-free on the client render thread.
+ * Written by chunk compiler worker threads (Vanilla mode) or SodiumSectionMetadataScanner (Sodium mode);
+ * read lock-free on the client render thread.
  */
 public final class SectionMetadataRegistry {
     private static final ConcurrentHashMap<Long, SectionMetadata> METADATA = new ConcurrentHashMap<>(4096);
@@ -35,5 +38,11 @@ public final class SectionMetadataRegistry {
 
     public static int size() {
         return METADATA.size();
+    }
+
+    public static void forEach(BiConsumer<Long, SectionMetadata> consumer) {
+        for (Map.Entry<Long, SectionMetadata> entry : METADATA.entrySet()) {
+            consumer.accept(entry.getKey(), entry.getValue());
+        }
     }
 }

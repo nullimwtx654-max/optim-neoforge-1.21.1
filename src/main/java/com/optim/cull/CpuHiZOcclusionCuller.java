@@ -487,4 +487,191 @@ public final class CpuHiZOcclusionCuller {
 
         return 0;
     }
+
+    // ==================== Sodium 0.8.x Mode Support ====================
+
+    private double sodiumCamX, sodiumCamY, sodiumCamZ;
+    private int sodiumScreenW = 1280, sodiumScreenH = 720;
+    private int sodiumFrameVisited = 0;
+    private int sodiumFrameHiZCulled = 0;
+    private int sodiumFrameSubpxCulled = 0;
+
+    // Reusable buffers for selecting nearest solid occluder boxes in Sodium mode
+    private final long[] sodiumOccKeys = new long[512];
+    private final SectionMetadata[] sodiumOccMetas = new SectionMetadata[512];
+    private final float[] sodiumOccDistSq = new float[512];
+
+    /**
+     * Rebuilds the CPU Hi-Z pyramid from cached SectionMetadata occluders right before
+     * Sodium's OcclusionCuller invokes SectionCollector.visit().
+     */
+    public void buildPyramidForSodium(
+            double camX, double camY, double camZ,
+            Matrix4f frustumMatrix,
+            Matrix4f projectionMatrix,
+            int screenWidth, int screenHeight
+    ) {
+        // Flush previous frame's Sodium visit counts to telemetry
+        OffloadTelemetry.lastFrameVisibleSections = sodiumFrameVisited;
+        OffloadTelemetry.lastFrameHiZCulled = sodiumFrameHiZCulled;
+        OffloadTelemetry.lastFrameSubpixelCulled = sodiumFrameSubpxCulled;
+        OffloadTelemetry.lastFrameFaceConeCulled = 0;
+
+        sodiumFrameVisited = 0;
+        sodiumFrameHiZCulled = 0;
+        sodiumFrameSubpxCulled = 0;
+
+        this.sodiumCamX = camX;
+        this.sodiumCamY = camY;
+        this.sodiumCamZ = camZ;
+        this.sodiumScreenW = Math.max(1, screenWidth);
+        this.sodiumScreenH = Math.max(1, screenHeight);
+
+        boolean hizEnabled = ClientConfig.ENABLE_CPU_HIZ_CULLING.get();
+        boolean subpxEnabled = ClientConfig.ENABLE_SUBPIXEL_CULLING.get();
+        if (!hizEnabled && !subpxEnabled) {
+            pyramidValid = false;
+            OffloadTelemetry.lastFrameOccludersRasterized = 0;
+            OffloadTelemetry.lastFrameHiZMicros = 0;
+            return;
+        }
+
+        long startNs = System.nanoTime();
+        viewProj.set(projectionMatrix).mul(frustumMatrix);
+        pyramidValid = false;
+        int occludersRasterized = 0;
+
+        if (hizEnabled) {
+            ensureResolution(ClientConfig.HIZ_WIDTH.get(), ClientConfig.HIZ_HEIGHT.get());
+            Arrays.fill(mipBuffers[0], 1.0f);
+
+            int maxOccluders = Math.min(ClientConfig.HIZ_MAX_OCCLUDERS.get(), sodiumOccKeys.length);
+            int[] count = {0};
+
+            // Collect nearby solid occluder boxes within 96 blocks of the camera
+            SectionMetadataRegistry.forEach((secLong, meta) -> {
+                if (!meta.hasOccluderBox) return;
+                int ox = SectionPos.x(secLong) << 4;
+                int oy = SectionPos.y(secLong) << 4;
+                int oz = SectionPos.z(secLong) << 4;
+
+                double minX = ox + meta.occMinX - camX;
+                double minY = oy + meta.occMinY - camY;
+                double minZ = oz + meta.occMinZ - camZ;
+                double maxX = ox + meta.occMaxX - camX;
+                double maxY = oy + meta.occMaxY - camY;
+                double maxZ = oz + meta.occMaxZ - camZ;
+
+                // Never rasterize an occluder containing the camera
+                if (minX <= 1.0 && maxX >= -1.0 && minY <= 1.0 && maxY >= -1.0 && minZ <= 1.0 && maxZ >= -1.0) {
+                    return;
+                }
+
+                double cx = (ox + 8.0) - camX;
+                double cy = (oy + 8.0) - camY;
+                double cz = (oz + 8.0) - camZ;
+                float d2 = (float) (cx * cx + cy * cy + cz * cz);
+                if (d2 > 112.0f * 112.0f) return;
+
+                int c = count[0];
+                if (c < sodiumOccKeys.length) {
+                    sodiumOccKeys[c] = secLong;
+                    sodiumOccMetas[c] = meta;
+                    sodiumOccDistSq[c] = d2;
+                    count[0] = c + 1;
+                }
+            });
+
+            int n = count[0];
+            // Partial selection of closest `maxOccluders` boxes (fast for n <= 512)
+            int limit = Math.min(n, maxOccluders);
+            for (int i = 0; i < limit; i++) {
+                int best = i;
+                float bestD = sodiumOccDistSq[i];
+                for (int j = i + 1; j < n; j++) {
+                    if (sodiumOccDistSq[j] < bestD) {
+                        bestD = sodiumOccDistSq[j];
+                        best = j;
+                    }
+                }
+                if (best != i) {
+                    long tk = sodiumOccKeys[i]; sodiumOccKeys[i] = sodiumOccKeys[best]; sodiumOccKeys[best] = tk;
+                    SectionMetadata tm = sodiumOccMetas[i]; sodiumOccMetas[i] = sodiumOccMetas[best]; sodiumOccMetas[best] = tm;
+                    float td = sodiumOccDistSq[i]; sodiumOccDistSq[i] = sodiumOccDistSq[best]; sodiumOccDistSq[best] = td;
+                }
+
+                long secLong = sodiumOccKeys[i];
+                SectionMetadata meta = sodiumOccMetas[i];
+                int ox = SectionPos.x(secLong) << 4;
+                int oy = SectionPos.y(secLong) << 4;
+                int oz = SectionPos.z(secLong) << 4;
+
+                if (rasterizeConservativeOccluder(
+                        (float) (ox + meta.occMinX - camX),
+                        (float) (oy + meta.occMinY - camY),
+                        (float) (oz + meta.occMinZ - camZ),
+                        (float) (ox + meta.occMaxX - camX),
+                        (float) (oy + meta.occMaxY - camY),
+                        (float) (oz + meta.occMaxZ - camZ)
+                )) {
+                    occludersRasterized++;
+                }
+            }
+
+            if (occludersRasterized > 0) {
+                buildMaxZPyramid();
+                pyramidValid = true;
+            }
+        }
+
+        OffloadTelemetry.lastFrameOccludersRasterized = occludersRasterized;
+        OffloadTelemetry.lastFrameHiZMicros = (System.nanoTime() - startNs) / 1000L;
+    }
+
+    /**
+     * Called from SodiumSectionCollectorMixin on each RenderSection Sodium wants to draw.
+     * Returns true if the section is provably occluded behind solid terrain or sub-pixel.
+     */
+    public boolean shouldCullSodiumSection(int cx, int cy, int cz, SectionMetadata meta) {
+        sodiumFrameVisited++;
+        boolean subpxEnabled = ClientConfig.ENABLE_SUBPIXEL_CULLING.get();
+        if (!subpxEnabled && !pyramidValid) {
+            return false;
+        }
+
+        int ox = cx << 4;
+        int oy = cy << 4;
+        int oz = cz << 4;
+
+        // Never cull camera section or immediate 1-section neighborhood
+        double dx = (ox + 8.0) - sodiumCamX;
+        double dy = (oy + 8.0) - sodiumCamY;
+        double dz = (oz + 8.0) - sodiumCamZ;
+        if (dx * dx + dy * dy + dz * dz < 24.0 * 24.0) {
+            return false;
+        }
+
+        float minX = (float) (ox + meta.minX - sodiumCamX);
+        float minY = (float) (oy + meta.minY - sodiumCamY);
+        float minZ = (float) (oz + meta.minZ - sodiumCamZ);
+        float maxX = (float) (ox + meta.maxX - sodiumCamX);
+        float maxY = (float) (oy + meta.maxY - sodiumCamY);
+        float maxZ = (float) (oz + meta.maxZ - sodiumCamZ);
+
+        int res = testProjectedAabb(
+                minX, minY, minZ, maxX, maxY, maxZ,
+                subpxEnabled, ClientConfig.SUBPIXEL_MIN_AREA_PX.get().floatValue(),
+                sodiumScreenW, sodiumScreenH,
+                pyramidValid, ClientConfig.HIZ_DEPTH_BIAS.get().floatValue()
+        );
+        if (res == 1) {
+            sodiumFrameSubpxCulled++;
+            return true;
+        }
+        if (res == 2) {
+            sodiumFrameHiZCulled++;
+            return true;
+        }
+        return false;
+    }
 }
